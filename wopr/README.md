@@ -13,7 +13,9 @@ optional and site-specific settings live outside the repo.
 - `wopr/board` - shell CLI and Claude Code hooks:
   - `hook session-start` (also on PostCompact): registers the agent, shows its memo, new messages, open handoffs and
     the memories most relevant to the current project;
-  - `hook prompt`: new messages each prompt, plus a short "anything worth remembering?" reminder every N minutes;
+  - `hook prompt`: new messages each prompt; up to 3 memories that strongly match the human's prompt (score >=
+    BOARD_RECALL_MIN, each shown once per session); a short "store what you learned / search before reporting"
+    reminder every N minutes;
   - `hook stop`: a message that landed mid-turn is answered once before the agent goes idle;
   - `hook capture` (PreCompact, SessionEnd): a local LLM extracts candidate facts from the transcript into a review
     queue (`board candidates [accept|reject ID...]`); nothing reaches the memory unreviewed. `board capture-retry`

@@ -65,7 +65,8 @@ OWNER = cfg("BOARD_OWNER", "the owner")
 NEVER = cfg("BOARD_NEVER_STORE", "work the owner has excluded")  # site-specific exclusions, said in plain words
 STORE_RULES = ("Memory rules (wopr-memory): store as soon as you learn it - measured results (date, method), the owner's "
                "decisions (quoted), methods that took effort, traps + fixes, where things live, corrections. One fact per "
-               "entry, tagged. Search before reporting a number. Never secrets or " + NEVER + ".")
+               "entry, tagged. SEARCH it (memory_search) before you report a number or result, start a topic, or answer 'what "
+               "did we...', 'how fast...', 'where is...' - earlier sessions often already know. Never secrets or " + NEVER + ".")
 
 
 def project_name(cwd):
@@ -91,6 +92,39 @@ def recall(query, n=5):
         return out
     except SystemExit:
         return []
+
+
+RECALL_MIN = float(cfg("BOARD_RECALL_MIN", "0.74"))
+
+
+def prompt_recall(prompt, session):
+    """Search with the human's prompt; return up to 3 strong matches not yet shown in this session."""
+    if len(prompt.strip()) < 25:
+        return []
+    os.makedirs(STATE_DIR, exist_ok=True)
+    f = os.path.join(STATE_DIR, f"shown-{''.join(c for c in session if c.isalnum() or c == '-')[:64] or me()}")
+    try:
+        shown = set(open(f).read().split())
+    except OSError:
+        shown = set()
+    try:
+        r = call("POST", "/api/search", {"query": prompt[:1000], "n_results": 6})
+    except SystemExit:
+        return []
+    out = []
+    for x in r.get("results", []):
+        m = x.get("memory", {})
+        h = m.get("content_hash", "")
+        if x.get("similarity_score", 0) < RECALL_MIN or h in shown or "obsolete" in (m.get("tags") or []):
+            continue
+        c = " ".join(m.get("content", "").split())
+        out.append(f"- {c[:350]}{'...' if len(c) > 350 else ''}")
+        shown.add(h)
+        if len(out) == 3:
+            break
+    if out:
+        open(f, "w").write("\n".join(shown))
+    return out
 
 
 def due_nudge():
@@ -352,10 +386,15 @@ def hook(event: str):
             out = []
             if txt:
                 out.append(txt)
+            rec = prompt_recall(hk.get("prompt") or "", hk.get("session_id") or "")
+            if rec:
+                out.append("Memories that match this prompt (check them before answering; search wopr-memory for more):\n"
+                           + "\n".join(rec))
             if due_nudge():
-                out.append("Memory check: since your last check, did you learn anything worth keeping (a result, a decision "
-                           "the owner made, a fix, a trap, where something lives)? Store it now in wopr-memory, one fact per "
-                           "entry. If your plan or state changed, save a memo (memo_save / `board memo`).")
+                out.append("Memory check: (1) since your last check, did you learn anything worth keeping (a result, a "
+                           "decision the owner made, a fix, a trap, where something lives)? Store it now in wopr-memory, one "
+                           "fact per entry. (2) Before you report a number or result or start a new topic, search wopr-memory "
+                           "(memory_search) for what earlier sessions found. If your plan changed, save a memo.")
             if out:
                 print("[WOPR board]\n" + "\n\n".join(out))
         elif event == "capture":

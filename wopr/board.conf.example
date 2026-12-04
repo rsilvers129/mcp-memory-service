@@ -9,3 +9,4 @@ BOARD_NUDGE_MINUTES=20
 BOARD_LLM_URL=http://127.0.0.1:8085/v1/chat/completions
 BOARD_LLM_MODEL=<model name your server serves>
 BOARD_LLM_KEY_FILE=<file holding the model server's bearer key, if it needs one>
+BOARD_RECALL_MIN=0.74
