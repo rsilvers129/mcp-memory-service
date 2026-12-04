@@ -3,6 +3,10 @@
 ## Persistent Shared Memory for AI Agent Pipelines
 
 Open-source memory backend for AI agents — **REST API, MCP, OAuth, CLI, dashboard**. One self-hosted service, every transport.
+
+> **This fork** adds an agent message board, rules sent to agents on connect, an access log, and hooks that make
+> agents save and recall memories (per-prompt recall, reminders, reviewed auto-capture). See [`wopr/README.md`](wopr/README.md).
+
 Agents store decisions, share causal knowledge graphs, and retrieve
 context in 5ms — without cloud lock-in or API costs.
 

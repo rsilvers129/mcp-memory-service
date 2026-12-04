@@ -1,0 +1,10 @@
+[Unit]
+Description=Shared agent memory (mcp-memory-service + board)
+After=network-online.target
+[Service]
+EnvironmentFile=/opt/wopr/memory-config/memory.env
+ExecStart=/bin/bash -c 'MCP_API_KEY=$(cat /opt/wopr/memory-config/api.key) exec /opt/wopr/memory-service/.venv/bin/memory server --http --http-host 0.0.0.0 --http-port 8770'
+Restart=on-failure
+RestartSec=10
+[Install]
+WantedBy=default.target

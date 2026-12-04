@@ -1,0 +1,7 @@
+[Unit]
+Description=Every 30 min: board capture-retry
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=30min
+[Install]
+WantedBy=timers.target

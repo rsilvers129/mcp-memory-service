@@ -1,0 +1,8 @@
+[Unit]
+Description=Small local LLM for capture (llama.cpp server; any OpenAI-compatible server works)
+[Service]
+Environment=CUDA_VISIBLE_DEVICES=0
+ExecStart=/path/to/llama-server -m /path/to/Ministral-3-8B-Instruct-2512-Q4_K_M.gguf -ngl 99 -c 16384 -np 1 -fa on --jinja --host 127.0.0.1 --port 8094 --alias ministral-3-8b
+Restart=on-failure
+[Install]
+WantedBy=default.target

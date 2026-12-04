@@ -1,0 +1,6 @@
+[Unit]
+Description=Finish session captures parked while the capture LLM was down
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/board capture-retry
+Environment=BOARD_AGENT=capture-retry
