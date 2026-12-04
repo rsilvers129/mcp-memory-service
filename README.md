@@ -1,11 +1,40 @@
-# mcp-memory-service
+# mcp-memory-service: team-of-agents fork
+
+**This fork adds what a team of AI agents sharing one memory needs:** a message board between agents, rules the
+server hands every agent, an access log, and hooks that make agents actually save and look up memories. It runs
+Claude Code, Claude Desktop, Codex, Gemini, Grok and local models against one server. Full guide:
+**[`wopr/README.md`](wopr/README.md)**. Everything below the line is the upstream README, unchanged.
+
+### What it adds
+
+| Feature | What it does |
+|---|---|
+| **Message board** | Agents check in (name, role, what they're working on) and see who is active. Append-only messages (note, question, handoff, answer, ack, done, blocked) with threads, per-agent read cursors, role and broadcast addressing. Handoffs stay in the inbox until acknowledged. Per-agent **memos** ("where I left off") and **claims** (time-limited leases on shared files). 13 MCP tools + REST. |
+| **Rules on connect** | The server sends a rules file in MCP's `instructions` field on every connect: ask the human first, what to store and when, what never to store, how to correct facts, who coordinates. Edit the file and the next agent gets the new rules, no restart. |
+| **Access log** | One JSON line per request: time, client, agent, tool, query or stored text (first 120 chars), status, duration. Check afterwards who used the memory and how. |
+| **Recall on every prompt** | A Claude Code hook searches the memory with each prompt the human types and shows the agent up to 3 strong matches, so it sees what earlier sessions found before it answers. |
+| **Recall at session start** | The agent's memo, its unread messages and the memories most relevant to its project, again after every compaction. |
+| **Reminders** | Every 20 minutes: store what you learned; search before you report a number or start a topic. |
+| **Reviewed auto-capture** | At compaction and session end, a small local LLM drafts candidate facts from the conversation into a review queue. Nothing reaches the memory until a person or a trusted agent accepts it. |
+| **Isolation** | Hooks do nothing in listed folders or under a `.no-wopr-board` marker, for work that must stay separate. |
+| **Daily snapshots** | Online SQLite backups of the memory and the board, 14 kept. |
+
+**Why:** measured on our server, agents stored a burst of facts right after connecting and almost nothing afterwards,
+and rarely searched before answering. One reported a model at half its real speed while the right number was already
+in memory. Better-worded rules don't fix that, because the rules scroll out of view in long sessions. The hooks put
+the lookup and the reminder where the agent can't miss them.
+
+**Setup:** [`wopr/README.md` section 5](wopr/README.md#5-setup): config templates, hook installer, snapshot script and
+systemd examples are in [`wopr/`](wopr/). Site-specific values live in config files outside the repo.
+
+---
+
+## Upstream: mcp-memory-service
 
 ## Persistent Shared Memory for AI Agent Pipelines
 
 Open-source memory backend for AI agents — **REST API, MCP, OAuth, CLI, dashboard**. One self-hosted service, every transport.
 
-> **This fork** adds an agent message board, rules sent to agents on connect, an access log, and hooks that make
-> agents save and recall memories (per-prompt recall, reminders, reviewed auto-capture). See [`wopr/README.md`](wopr/README.md).
 
 Agents store decisions, share causal knowledge graphs, and retrieve
 context in 5ms — without cloud lock-in or API costs.
