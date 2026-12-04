@@ -1,0 +1,11 @@
+# Copy to /opt/wopr/memory-config/board.conf (or point BOARD_CONF at it). KEY=VALUE.
+WOPR_MEMORY_URL=http://127.0.0.1:8770
+BOARD_OWNER=<your name>
+BOARD_NEVER_STORE=<kinds of work that must never be stored, in plain words>
+BOARD_DENY_DIRS=<folders whose sessions must never see the board, colon-separated>
+BOARD_TMUX_NAMES=<tmux session>=<board name>,...
+BOARD_CANDIDATES_DIR=/opt/wopr/memory-data/candidates
+BOARD_NUDGE_MINUTES=20
+BOARD_LLM_URL=http://127.0.0.1:8085/v1/chat/completions
+BOARD_LLM_MODEL=<model name your server serves>
+BOARD_LLM_KEY_FILE=<file holding the model server's bearer key, if it needs one>

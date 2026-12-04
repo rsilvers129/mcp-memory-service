@@ -399,6 +399,11 @@ def create_app() -> FastAPI:
     # Request body-size cap (disk/memory exhaustion + buffer-overflow guard).
     # Global cap for all routes, tighter cap for /oauth/*, document ingestion
     # exempt. Added last so it runs first (outermost) on the inbound path.
+    # WOPR access log (who used the memory, when, which tool/query). Added before the body cap so the cap stays
+    # outermost and this only ever reads bodies that passed it. Off unless MCP_ACCESS_LOG is set.
+    from .access_log import AccessLogMiddleware
+    app.add_middleware(AccessLogMiddleware)
+
     from .body_limit import BodySizeLimitMiddleware
     app.add_middleware(BodySizeLimitMiddleware)
 
@@ -464,6 +469,9 @@ def create_app() -> FastAPI:
 
     # Include MCP protocol router
     app.include_router(mcp_router, tags=["mcp-protocol"])
+    # WOPR message board REST (/api/agents, /api/messages, /api/memos, /api/claims), same auth as the memory API.
+    from .wopr_board import router as wopr_messaging_router  # v2 board
+    app.include_router(wopr_messaging_router)
 
     # Include OAuth routers if enabled
     if OAUTH_ENABLED:

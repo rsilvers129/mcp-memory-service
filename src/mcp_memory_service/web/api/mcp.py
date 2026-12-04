@@ -83,7 +83,26 @@ async def _scope_refusal(server, user, request_id, tool_name: str, arguments: di
     return JSONResponse(content=response.model_dump(exclude_none=True), status_code=403)
 
 
+from .. import wopr_board as wopr_messaging  # v2 board (wopr_board.py)
+
 router = APIRouter(prefix="/mcp", tags=["mcp"])
+
+
+def _server_instructions() -> str | None:
+    """Standing instructions for connecting agents (MCP `initialize` -> `instructions`).
+
+    Read on every initialize so edits to the file apply without a restart. Unset or unreadable -> none.
+    """
+    import os
+    path = os.getenv("MCP_SERVER_INSTRUCTIONS_FILE")
+    if not path:
+        return None
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read().strip()
+    except OSError:
+        return None
+    return text or None
 
 
 class MCPRequest(BaseModel):
@@ -222,17 +241,20 @@ async def mcp_endpoint(
         server = _get_memory_server()
 
         if request.method == "initialize":
-            response = MCPResponse(
-                id=request.id,
-                result={
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
-                    "serverInfo": {
-                        "name": "mcp-memory-service",
-                        "version": __version__,
-                    },
+            result = {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {"tools": {}},
+                "serverInfo": {
+                    "name": "mcp-memory-service",
+                    "version": __version__,
                 },
-            )
+            }
+            # WOPR (rsilvers129 fork): standing instructions every connecting agent sees, e.g. the
+            # honor-system approval rule. Text comes from the file named by MCP_SERVER_INSTRUCTIONS_FILE.
+            instructions = _server_instructions()
+            if instructions:
+                result["instructions"] = instructions
+            response = MCPResponse(id=request.id, result=result)
             return JSONResponse(content=response.model_dump(exclude_none=True))
 
         elif request.method == "ping":
@@ -245,7 +267,8 @@ async def mcp_endpoint(
             local_only = server.local_only_tools()
             response = MCPResponse(
                 id=request.id,
-                result={"tools": [_tool_to_dict(t) for t in tools if t.name not in local_only]},
+                result={"tools": [_tool_to_dict(t) for t in tools if t.name not in local_only]
+                        + list(wopr_messaging.TOOLS)},   # WOPR: presence + messaging tools
             )
             return JSONResponse(content=response.model_dump(exclude_none=True))
 
@@ -271,6 +294,19 @@ async def mcp_endpoint(
                     content=response.model_dump(exclude_none=True),
                     status_code=400,
                 )
+
+            # WOPR presence + messaging tools (wopr_messaging.py): handled here, not by MemoryServer.
+            if tool_name in wopr_messaging.TOOL_NAMES:
+                try:
+                    text = wopr_messaging.call_tool(tool_name, arguments, http_request.headers.get("X-Agent-ID"))
+                    is_err = False
+                except Exception as e:  # noqa: BLE001
+                    text, is_err = str(e), True
+                response = MCPResponse(
+                    id=request.id,
+                    result=_wrap_tool_result([types.TextContent(type="text", text=text)], is_error=is_err),
+                )
+                return JSONResponse(content=response.model_dump(exclude_none=True))
 
             # Local-only tools (e.g. memory_harvest, memory_ingest) read
             # caller-supplied filesystem paths and must not reach a remote

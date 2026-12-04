@@ -1,0 +1,460 @@
+#!/usr/bin/env python3
+"""board - the agent message board from a shell (2026-12-03; design after a friend's LOCAL-BOARD-STARTER).
+
+The sender is BOARD_AGENT from the environment (set when the agent is launched) - never taken from the message.
+Server: WOPR_MEMORY_URL (default http://127.0.0.1:8770), key from WOPR_MEMORY_KEY_FILE (default
+/opt/wopr/memory-config/api.key). On another machine: WOPR_MEMORY_URL=http://<server>:8770 and a key file.
+Site settings (owner name, excluded folders, model URL, tmux names) come from BOARD_CONF (default
+/opt/wopr/memory-config/board.conf, KEY=VALUE lines), so nothing site-specific lives in this file.
+
+  board post --to NAME|role:ROLE|* [--kind note|question|handoff|answer|blocked] [--reply-to ID] [--subject S] "text"
+  board inbox                 new messages (shown once), then your open handoffs
+  board ack ID ["text"]       "got it": closes a handoff as picked up
+  board done ID "text"        closes it as finished
+  board thread ID             the whole conversation
+  board unpicked              handoffs you sent that nobody picked up
+  board memo "text" | board memo   save / show your working state
+  board who [MINUTES]         agents on the board, their state and what they are doing
+  board checkin "working on" [--role R] [--state working|idle|ended]
+  board claim PATH [MINUTES] ["note"] | board release PATH | board claims
+  board hook session-start|prompt|stop|capture   (Claude Code hooks; never block the prompt)
+  board candidates [accept|reject ID ...]  review queue of facts auto-captured at compaction / session end
+  board capture-retry                      re-run captures parked while the local model was down (timer)
+"""
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+def _load_conf():
+    conf = {}
+    try:
+        for l in open(os.environ.get("BOARD_CONF", "/opt/wopr/memory-config/board.conf")):
+            l = l.strip()
+            if l and not l.startswith("#") and "=" in l:
+                k, v = l.split("=", 1)
+                conf[k.strip()] = v.strip()
+    except OSError:
+        pass
+    return conf
+
+
+CONF = _load_conf()
+cfg = lambda k, d="": os.environ.get(k, CONF.get(k, d))  # noqa: E731
+URL = cfg("WOPR_MEMORY_URL", "http://127.0.0.1:8770").rstrip("/")
+KEYFILE = os.environ.get("WOPR_MEMORY_KEY_FILE", "/opt/wopr/memory-config/api.key")
+TIMEOUT = float(os.environ.get("BOARD_TIMEOUT", "5"))
+STATE_DIR = os.path.expanduser(os.environ.get("BOARD_STATE_DIR", "~/.cache/wopr-board"))
+# Folders whose sessions must never see the board (isolated work): BOARD_DENY_DIRS=dir1:dir2 in board.conf.
+# A file named .no-wopr-board in a folder or any parent also turns the hooks off there.
+NO_BOARD_DIRS = [p for p in cfg("BOARD_DENY_DIRS").split(":") if p]
+
+
+TMUX_NAMES = dict(x.split("=", 1) for x in cfg("BOARD_TMUX_NAMES").split(",") if "=" in x)  # e.g. host=host-claude
+
+
+CAND_DIR = cfg("BOARD_CANDIDATES_DIR", "/opt/wopr/memory-data/candidates")
+NUDGE_MIN = float(cfg("BOARD_NUDGE_MINUTES", "20"))
+LLM_URL = cfg("BOARD_LLM_URL", "http://127.0.0.1:8085/v1/chat/completions")
+LLM_MODEL = cfg("BOARD_LLM_MODEL", "local")
+LLM_KEY_ENV = cfg("BOARD_LLM_KEY_FILE", "")  # a file holding the model server's bearer key, if it needs one
+OWNER = cfg("BOARD_OWNER", "the owner")
+NEVER = cfg("BOARD_NEVER_STORE", "work the owner has excluded")  # site-specific exclusions, said in plain words
+STORE_RULES = ("Memory rules (wopr-memory): store as soon as you learn it - measured results (date, method), the owner's "
+               "decisions (quoted), methods that took effort, traps + fixes, where things live, corrections. One fact per "
+               "entry, tagged. Search before reporting a number. Never secrets or " + NEVER + ".")
+
+
+def project_name(cwd):
+    try:
+        import subprocess
+        top = subprocess.run(["git", "-C", cwd, "rev-parse", "--show-toplevel"], capture_output=True, text=True,
+                             timeout=2).stdout.strip()
+        if top:
+            return os.path.basename(top)
+    except Exception:
+        pass
+    return os.path.basename(cwd.rstrip("/")) or cwd
+
+
+def recall(query, n=5):
+    try:
+        r = call("POST", "/api/search", {"query": query, "n_results": n})
+        out = []
+        for x in r.get("results", [])[:n]:
+            m = x.get("memory", {})
+            c = " ".join(m.get("content", "").split())
+            out.append(f"- {c[:300]}{'...' if len(c) > 300 else ''}")
+        return out
+    except SystemExit:
+        return []
+
+
+def due_nudge():
+    os.makedirs(STATE_DIR, exist_ok=True)
+    f = os.path.join(STATE_DIR, f"nudge-{me()}")
+    now = time.time()
+    try:
+        last = float(open(f).read().strip())
+    except Exception:
+        last = 0
+        open(f, "w").write(str(now))
+        return False
+    if now - last >= NUDGE_MIN * 60:
+        open(f, "w").write(str(now))
+        return True
+    return False
+
+
+def transcript_text(path, max_chars=int(cfg("BOARD_CAPTURE_CHARS", "40000"))):
+    """Last user/assistant text of a Claude Code transcript (JSONL), newest last, up to max_chars."""
+    parts = []
+    try:
+        with open(path, errors="replace") as fh:
+            lines = fh.readlines()[-3000:]
+    except Exception:
+        return ""
+    for l in lines:
+        try:
+            j = json.loads(l)
+        except Exception:
+            continue
+        role = j.get("type")
+        if role not in ("user", "assistant"):
+            continue
+        c = (j.get("message") or {}).get("content")
+        if isinstance(c, str):
+            txt = c
+        elif isinstance(c, list):
+            txt = "\n".join(b.get("text", "") for b in c if isinstance(b, dict) and b.get("type") == "text")
+        else:
+            txt = ""
+        if txt.strip():
+            parts.append(f"[{role}] {txt.strip()}")
+    t = "\n\n".join(parts)
+    return t[-max_chars:]
+
+
+EXTRACT_PROMPT = """You read the end of an AI agent's working session and pick out facts worth keeping
+in a shared long-term memory for other agents and future sessions. Keep ONLY durable, specific facts a careful human
+colleague would want next week: measured results (with date, settings, method), decisions the human owner stated
+(quote him), methods/commands that finally worked, traps and their fixes, where things live (paths, services, ports),
+project state that outlives the session, corrections of earlier mistakes.
+Do NOT include: secrets, passwords, API keys; anything about {never}; guesses;
+plans never carried out; temporary state; chit-chat. If nothing qualifies, return [].
+Return ONLY a JSON array (no prose), at most 8 items, each: {"content": "<one self-contained fact, 1-4 sentences, with
+date and exact paths/commands>", "tags": ["<2-4 lowercase tags>"]}.
+
+SESSION EXCERPT:
+"""
+
+
+def extract_facts(text):
+    key = ""
+    if LLM_KEY_ENV:
+        try:
+            key = open(os.path.expanduser(LLM_KEY_ENV)).read().strip()
+        except OSError:
+            pass
+    body = {"model": LLM_MODEL, "messages": [{"role": "user", "content": EXTRACT_PROMPT.replace("{never}", NEVER) + text}],
+            "max_tokens": 3000, "temperature": 0.2, "reasoning_effort": "low",
+            "chat_template_kwargs": {"enable_thinking": False}}
+    req = urllib.request.Request(LLM_URL, json.dumps(body).encode(), {
+        "Content-Type": "application/json", **({"Authorization": "Bearer " + key} if key else {})})
+    with urllib.request.urlopen(req, timeout=600) as r:
+        out = json.load(r)["choices"][0]["message"]["content"] or ""
+    a, b = out.find("["), out.rfind("]")
+    items = json.loads(out[a:b + 1]) if a >= 0 and b > a else []
+    return [i for i in items if isinstance(i, dict) and str(i.get("content", "")).strip()]
+
+
+def capture_worker(transcript, agent, cwd, event):
+    """Detached: extract candidate facts with the LOCAL model into the review queue (never straight into memory).
+    If the model is down (benchmark windows), park the excerpt in pending/ for `board capture-retry`."""
+    os.makedirs(os.path.join(CAND_DIR, "pending"), exist_ok=True)
+    text = transcript_text(transcript)
+    if len(text) < 500:
+        return
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    meta = {"agent": agent, "cwd": cwd, "event": event, "transcript": transcript, "captured": stamp}
+    try:
+        facts = extract_facts(text)
+    except Exception as e:
+        json.dump({"meta": meta, "text": text, "error": str(e)[:200]},
+                  open(os.path.join(CAND_DIR, "pending", f"{stamp}-{agent}.json"), "w"))
+        return
+    with open(os.path.join(CAND_DIR, time.strftime("%Y%m%d") + ".jsonl"), "a") as fh:
+        for f in facts:
+            fh.write(json.dumps({"id": os.urandom(4).hex(), "status": "pending", "meta": meta,
+                                 "content": f["content"], "tags": f.get("tags", [])}) + "\n")
+
+
+def capture_retry():
+    pdir = os.path.join(CAND_DIR, "pending")
+    for fn in sorted(os.listdir(pdir)) if os.path.isdir(pdir) else []:
+        p = os.path.join(pdir, fn)
+        try:
+            d = json.load(open(p))
+            facts = extract_facts(d["text"])
+        except Exception:
+            return  # model still down: try again next time
+        with open(os.path.join(CAND_DIR, time.strftime("%Y%m%d") + ".jsonl"), "a") as fh:
+            for f in facts:
+                fh.write(json.dumps({"id": os.urandom(4).hex(), "status": "pending", "meta": d["meta"],
+                                     "content": f["content"], "tags": f.get("tags", [])}) + "\n")
+        os.remove(p)
+
+
+def candidates(action=None, ids=()):
+    """List / accept / reject auto-captured candidate facts (review queue)."""
+    files = sorted(f for f in os.listdir(CAND_DIR) if f.endswith(".jsonl")) if os.path.isdir(CAND_DIR) else []
+    changed = 0
+    for fn in files:
+        p = os.path.join(CAND_DIR, fn)
+        rows = [json.loads(l) for l in open(p) if l.strip()]
+        for r in rows:
+            if action is None and r["status"] == "pending":
+                print(f"{r['id']}  [{r['meta'].get('agent')} {r['meta'].get('captured')}] {r['content']}  tags={r['tags']}")
+            elif action in ("accept", "reject") and r["id"] in ids and r["status"] == "pending":
+                if action == "accept":
+                    call("POST", "/api/memories", {"content": r["content"], "tags": sorted(set(r["tags"] + ["auto-captured"]))},
+                         agent=r["meta"].get("agent") or me())
+                r["status"] = action + "ed"
+                changed += 1
+        if action:
+            with open(p, "w") as fh:
+                fh.writelines(json.dumps(r) + "\n" for r in rows)
+    if action:
+        print(f"{changed} {action}ed")
+
+
+def _tmux_session_of_this_process() -> str:
+    """The tmux session this process runs in, found by walking up the parent chain to a tmux pane's process.
+    (Claude Code does not pass TMUX/TMUX_PANE to hooks, and `tmux display-message` without a target answers for the
+    most recently used session, not ours - 12-03.)"""
+    try:
+        import subprocess
+        out = subprocess.run(["tmux", "list-panes", "-a", "-F", "#{pane_pid} #{session_name}"], capture_output=True,
+                             text=True, timeout=2).stdout
+        panes = dict(l.split(" ", 1) for l in out.splitlines() if " " in l)
+        pid = os.getpid()
+        for _ in range(40):
+            if str(pid) in panes:
+                return panes[str(pid)].strip()
+            with open(f"/proc/{pid}/stat") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+            if pid <= 1:
+                break
+    except Exception:
+        pass
+    return ""
+
+
+def me() -> str:
+    """BOARD_AGENT if set; else, inside tmux, the tmux session name (so long-running Claude sessions on wopr get a stable
+    name without a restart); otherwise unknown."""
+    a = os.environ.get("BOARD_AGENT", "").strip()
+    if not a:
+        a = _tmux_session_of_this_process()
+        a = TMUX_NAMES.get(a, a)
+    if not a:
+        sys.exit("board: set BOARD_AGENT to your agent name (it is your address on the board)")
+    return a
+
+
+def call(method: str, path: str, body=None, agent=None, params=None):
+    with open(KEYFILE) as fh:
+        key = fh.read().strip()
+    url = URL + path + ("?" + urllib.parse.urlencode(params) if params else "")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(url, data=data, method=method, headers={
+        "Authorization": "Bearer " + key, "X-Agent-ID": agent or me(), "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=TIMEOUT) as r:
+            return json.load(r)
+    except urllib.error.HTTPError as e:
+        sys.exit(f"board: {e.code} {e.read().decode(errors='replace')[:300]}")
+
+
+def fmt(m) -> str:
+    head = f"#{m['id']} {m['kind']} from {m['from']} to {m['to']} ({m['sent']})"
+    if m.get("reply_to"):
+        head += f" re #{m['reply_to']}"
+    if m.get("subject"):
+        head += f" - {m['subject']}"
+    return head + "\n" + "\n".join("  " + l for l in m["body"].splitlines())
+
+
+def show_inbox(box, empty_note=True):
+    out = []
+    if box["new"]:
+        out.append("New board messages for you:")
+        out += [fmt(m) for m in box["new"]]
+    if box["open_handoffs"]:
+        out.append("Open handoffs to you (shown until you `board ack ID` or `board done ID \"...\"`):")
+        out += [fmt(m) for m in box["open_handoffs"]]
+    if not out and empty_note:
+        out.append("No new board messages.")
+    return "\n".join(out)
+
+
+def denied_here() -> bool:
+    cwd = os.path.realpath(os.getcwd())
+    if any(cwd == d or cwd.startswith(d.rstrip("/") + "/") for d in NO_BOARD_DIRS):
+        return True
+    p = cwd
+    while True:
+        if os.path.exists(os.path.join(p, ".no-wopr-board")):
+            return True
+        parent = os.path.dirname(p)
+        if parent == p:
+            return False
+        p = parent
+
+
+def hook(event: str):
+    """Claude Code hooks. Never block a prompt: short timeout, any error -> print nothing, exit 0."""
+    try:
+        raw = sys.stdin.read() if not sys.stdin.isatty() else ""
+        hk = json.loads(raw) if raw.strip() else {}
+    except Exception:
+        hk = {}
+    if denied_here():
+        return
+    try:
+        me()
+    except SystemExit:
+        return
+    global TIMEOUT
+    TIMEOUT = 3
+    try:
+        if event == "session-start":
+            call("POST", "/api/agents/checkin", {"working_on": "", "session_id": hk.get("session_id", ""),
+                                                  "cwd": os.getcwd(), "state": "working"})
+            memo = call("GET", "/api/memos", params={"history": 1})
+            box = call("GET", "/api/messages/inbox")
+            parts = [f"[WOPR board] You are '{me()}' on the agent message board (tool: `board`, or the wopr-memory "
+                     "message_* tools). Rules: /opt/wopr/memory-config/instructions.md.", STORE_RULES]
+            if memo:
+                parts.append(f"Your last memo ({memo[0]['saved']}):\n{memo[0]['body']}")
+            proj = project_name(os.getcwd())
+            rec = recall(f"{proj} {(memo[0]['body'][:200] if memo else '')}")
+            if rec:
+                parts.append(f"Memories that may be relevant to '{proj}' (search wopr-memory for more):\n" + "\n".join(rec))
+            parts.append(show_inbox(box))
+            print("\n\n".join(parts))
+        elif event == "prompt":
+            box = call("GET", "/api/messages/inbox")
+            txt = show_inbox(box, empty_note=False)
+            out = []
+            if txt:
+                out.append(txt)
+            if due_nudge():
+                out.append("Memory check: since your last check, did you learn anything worth keeping (a result, a decision "
+                           "the owner made, a fix, a trap, where something lives)? Store it now in wopr-memory, one fact per "
+                           "entry. If your plan or state changed, save a memo (memo_save / `board memo`).")
+            if out:
+                print("[WOPR board]\n" + "\n\n".join(out))
+        elif event == "capture":
+            tp = hk.get("transcript_path") or ""
+            if tp and os.path.exists(tp):
+                import subprocess
+                subprocess.Popen([sys.executable, os.path.abspath(__file__), "capture-worker", tp, me(), os.getcwd(),
+                                  hk.get("hook_event_name", "")], start_new_session=True,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            if hk.get("hook_event_name") == "PreCompact":
+                print(STORE_RULES)
+        elif event == "stop":
+            if hk.get("stop_hook_active"):
+                return  # already blocked once for this stop: let it stop (no ping-pong between agents)
+            c = call("GET", "/api/messages/counts")
+            if c.get("unread"):
+                os.makedirs(STATE_DIR, exist_ok=True)
+                mark = os.path.join(STATE_DIR, f"stop-{me()}")
+                last = open(mark).read().strip() if os.path.exists(mark) else ""
+                box = call("GET", "/api/messages/inbox", params={"move_cursor": "true"})
+                ids = ",".join(str(m["id"]) for m in box["new"])
+                if ids and ids != last:
+                    open(mark, "w").write(ids)
+                    print(json.dumps({"decision": "block",
+                                      "reason": "[WOPR board] A message arrived while you worked - answer it before "
+                                                "stopping:\n" + show_inbox(box, empty_note=False)}))
+            call("POST", "/api/agents/checkin", {"state": "idle"})
+    except SystemExit:
+        return
+    except Exception:
+        return
+
+
+def main(argv):
+    if not argv or argv[0] in ("-h", "--help", "help"):
+        print(__doc__)
+        return
+    cmd, rest = argv[0], argv[1:]
+
+    def opt(name, default=None):
+        if name in rest:
+            i = rest.index(name)
+            v = rest[i + 1]
+            del rest[i:i + 2]
+            return v
+        return default
+
+    if cmd == "hook":
+        hook(rest[0] if rest else "")
+        return
+    if cmd == "capture-worker":
+        capture_worker(*rest[:4])
+        return
+    if cmd == "capture-retry":
+        capture_retry()
+        return
+    if cmd == "candidates":
+        candidates(rest[0] if rest else None, set(rest[1:]))
+        return
+    if cmd == "post":
+        to = opt("--to", "*")
+        kind = opt("--kind", "note")
+        rt = opt("--reply-to")
+        subj = opt("--subject", "")
+        print(json.dumps(call("POST", "/api/messages", {"to": to, "kind": kind, "reply_to": int(rt) if rt else None,
+                                                        "subject": subj, "body": " ".join(rest)}), indent=1))
+    elif cmd == "inbox":
+        print(show_inbox(call("GET", "/api/messages/inbox")))
+    elif cmd in ("ack", "done"):
+        print(json.dumps(call("POST", f"/api/messages/{cmd}", {"id": int(rest[0]), "text": " ".join(rest[1:])}), indent=1))
+    elif cmd == "thread":
+        print("\n".join(fmt(m) for m in call("GET", f"/api/messages/thread/{int(rest[0])}")))
+    elif cmd == "unpicked":
+        print("\n".join(fmt(m) for m in call("GET", "/api/messages/unpicked")) or "All your handoffs were picked up.")
+    elif cmd == "memo":
+        if rest:
+            print(json.dumps(call("POST", "/api/memos", {"body": " ".join(rest)}), indent=1))
+        else:
+            m = call("GET", "/api/memos")
+            print(f"{m[0]['saved']}\n{m[0]['body']}" if m else "No memo yet.")
+    elif cmd == "who":
+        for a in call("GET", "/api/agents/active", params={"minutes": rest[0] if rest else 30}):
+            print(f"{a['agent']:22} {a['state'] or '':8} {a['last_seen']}  {a['role'] or '':12} {a['working_on'] or ''}")
+    elif cmd == "checkin":
+        role = opt("--role", "")
+        state = opt("--state", "working")
+        print(json.dumps(call("POST", "/api/agents/checkin", {"working_on": " ".join(rest), "role": role,
+                                                              "state": state, "cwd": os.getcwd()}), indent=1))
+    elif cmd == "claim":
+        print(json.dumps(call("POST", "/api/claims", {"path": rest[0], "minutes": int(rest[1]) if len(rest) > 1 else 30,
+                                                      "note": " ".join(rest[2:])}), indent=1))
+    elif cmd == "release":
+        print(json.dumps(call("DELETE", "/api/claims", params={"path": rest[0]}), indent=1))
+    elif cmd == "claims":
+        for c in call("GET", "/api/claims"):
+            print(f"{c['path']}  held by {c['holder']} until {c['until']}  {c['note'] or ''}")
+    else:
+        sys.exit(f"board: unknown command {cmd} (board --help)")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])
